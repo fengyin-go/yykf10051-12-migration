@@ -1,9 +1,14 @@
 """模块服务基类：共享查询、登记、动作和统计骨架，业务差异留在各模块文件。"""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
-from app.store import store
+from app.storage import data_store as store
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
 class BaseModuleService:
@@ -61,13 +66,23 @@ class BaseModuleService:
         entry["status"] = self.STATUS_ORDER[0]
         entry["pending"] = True
         entry["abnormal"] = False
+        registered_at = _now_iso()
+        entry["登记时间"] = registered_at
+        entry["状态历史"] = [
+            {"at": registered_at, "action": "登记", "from_status": None,
+             "to_status": self.STATUS_ORDER[0]}
+        ]
         rows.append(entry)
         self.after_create(entry)
         return entry, []
 
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         with store.edit(self.MODULE):
-            return self._run_action(entry_id, action)
+            entry, message = self._run_action(entry_id, action)
+        # 事务已提交后再执行跨模块/跨存储的后置同步，避免在外层写事务里另开连接。
+        if entry is not None:
+            self.after_commit_action(entry, action)
+        return entry, message
 
     def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         entry = store.find(self.MODULE, entry_id)
@@ -84,6 +99,27 @@ class BaseModuleService:
             if any(row.get(field) == entry[field] and row['status'] == hold['source_status']
                    for row in store.rows(hold['source'])):
                 return None, hold['message']
+        old_status = entry.get("status")
+        at = _now_iso()
+        event = {
+            "at": at,
+            "action": action,
+            "from_status": old_status,
+            "to_status": target,
+        }
+        history = entry.setdefault("状态历史", [])
+        if not isinstance(history, list):
+            history = []
+            entry["状态历史"] = history
+        history.append(event)
+        if target == "已确认" and old_status != "已确认":
+            # 原确认时间随确认动作落库；迁移回执据此回查
+            entry["确认时间"] = at
+            confirm_history = entry.setdefault("确认历史", [])
+            if isinstance(confirm_history, list):
+                confirm_history.append(dict(event))
+            else:
+                entry["确认历史"] = [dict(event)]
         entry["status"] = target
         entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
         entry["abnormal"] = action in self.NEGATIVE_ACTIONS
@@ -111,4 +147,8 @@ class BaseModuleService:
         pass
 
     def after_action(self, entry, action):
+        pass
+
+    def after_commit_action(self, entry, action):
+        """动作事务提交后的钩子（如把确认结果同步到关联模块/存储）。"""
         pass
